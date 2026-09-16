@@ -1,0 +1,20 @@
+services:
+  studkom:
+    build: .
+    image: studkom:latest
+    container_name: studkom
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # база пользователей и статистики переживает пересборки
+      - ./data:/app/data
+      # тексты правятся без пересборки: залить content/ и /reload в боте
+      - ./content:/app/content:ro
+    # на VPS 1 ГБ памяти и ещё три сервиса
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

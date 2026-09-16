@@ -1,0 +1,31 @@
+# secrets
+.env
+
+# database
+data/
+
+# python
+__pycache__/
+*.pyc
+venv/
+.venv/
+.pytest_cache/
+
+# ide
+.vscode/
+.idea/
+
+# os
+.DS_Store
+Thumbs.db
+
+# docker / deploy
+deploy.env
+
+# настоящие тексты бота: в них телефоны, почты и страницы ВК людей.
+# В репозитории — content.example/ с вымышленными данными
+content/
+
+# внутреннее: исходники от студкома (переписка, docx, старый бот) и записка о передаче
+materials/
+ПЕРЕДАЧА.md
