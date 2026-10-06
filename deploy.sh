@@ -24,7 +24,7 @@ fi
 # .env едет как .env.local и кладётся на место, только если на сервере его ещё нет:
 # боевой может отличаться от локального
 tar czf - --exclude=__pycache__ --transform 's/^\.env$/.env.local/' \
-    Dockerfile .dockerignore docker-compose.yml run_bot.py core bot content .env \
+    Dockerfile .dockerignore docker-compose.yml run_bot.py core bot content watchdog.sh .env \
     | ssh "$SERVER" "set -e
         mkdir -p $DIR/data && cd $DIR
         rm -rf core bot content
@@ -32,6 +32,10 @@ tar czf - --exclude=__pycache__ --transform 's/^\.env$/.env.local/' \
         [ -f .env ] || mv .env.local .env
         rm -f .env.local && chmod 600 .env
         chown 10001:10001 data
+        chmod +x watchdog.sh
+        # строка сторожа в cron root: старая убирается, новая ставится — повторный деплой не плодит дублей
+        (crontab -l 2>/dev/null | grep -v 'studkom/watchdog.sh'; \
+         echo '*/5 * * * * $DIR/watchdog.sh >> /var/log/studkom-watchdog.log 2>&1') | crontab -
         docker compose up -d --build
         sleep 5
         docker compose ps
