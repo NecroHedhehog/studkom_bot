@@ -27,4 +27,9 @@ DB_PATH = PROJECT_ROOT / os.getenv('DB_PATH', 'data/bot.db')
 CONTENT_DIR = PROJECT_ROOT / os.getenv('CONTENT_DIR', 'content')
 
 # Telegram ID админов через запятую: им доступны /stats, /check, /reload
-ADMIN_IDS = {int(x) for x in os.getenv('ADMIN_IDS', '').replace(' ', '').split(',') if x}
+_ADMIN_LIST = [int(x) for x in os.getenv('ADMIN_IDS', '').replace(' ', '').split(',') if x]
+ADMIN_IDS = set(_ADMIN_LIST)
+
+# Куда бот пересылает сообщения «ошибка или идея»: чат или группа.
+# Не задан — первому из ADMIN_IDS, как и тревоги сторожа. Нет ни того ни другого — кнопки нет
+FEEDBACK_CHAT_ID = int(os.getenv('FEEDBACK_CHAT_ID') or 0) or (_ADMIN_LIST[0] if _ADMIN_LIST else None)

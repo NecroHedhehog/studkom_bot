@@ -6,19 +6,23 @@ Telegram-бот Студкома ДСВ-ДСК-ДСЯ.
 import html
 import logging
 import re
+import time
 
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
 )
 
-from core.config import ADMIN_IDS, BOT_TOKEN, CONTENT_DIR
+from core.config import ADMIN_IDS, BOT_TOKEN, CONTENT_DIR, FEEDBACK_CHAT_ID
 from core.content import DORMS, ROOT, Content
-from core.database import get_connection, get_dorm, get_stats, log_action, set_dorm, track_user
+from core.database import (
+    add_feedback, feedback_author, get_connection, get_dorm, get_stats, last_context,
+    log_action, set_dorm, track_user,
+)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger('studkom')
@@ -29,11 +33,20 @@ content = Content.load(CONTENT_DIR)
 NODE_COMMAND_RE = re.compile(r'^[/\\]([a-z][a-z0-9_]*)(?:@\w+)?$')
 SHORT_LABEL = 18    # короткие кнопки ставим по две в ряд
 
+FEEDBACK_BUTTON = '💬 Сообщить об ошибке или идее'
+FEEDBACK_COOLDOWN = 60      # секунд между сообщениями от одного человека
+# Кто сейчас пишет сообщение о боте. В памяти: после перезапуска бота человек
+# просто нажмёт кнопку ещё раз
+awaiting_feedback: set[int] = set()
+last_feedback: dict[int, float] = {}
+
 
 # === Пользователь ===
 
 def remember(user, chat_id: int, action: str, detail: str = None) -> str | None:
     """Обновить профиль, записать действие и вернуть выбранное общежитие."""
+    # любое действие в боте (кнопка, команда) отменяет начатое сообщение о боте
+    awaiting_feedback.discard(chat_id)
     conn = get_connection()
     track_user(conn, chat_id, user.username, user.first_name)
     log_action(conn, chat_id, action, detail)
@@ -88,6 +101,8 @@ def build_keyboard(key: str, dorm: str | None) -> InlineKeyboardMarkup:
     if key not in (ROOT, home) and back != home:
         nav.append(InlineKeyboardButton(text='🏠 Меню', callback_data=f'n:{home}'))
     if key in DORMS:
+        if FEEDBACK_CHAT_ID:
+            rows.append([InlineKeyboardButton(text=FEEDBACK_BUTTON, callback_data='fb')])
         nav = [InlineKeyboardButton(text='🔄 Сменить общежитие', callback_data=f'n:{ROOT}')]
     if nav:
         rows.append(nav)
@@ -148,7 +163,8 @@ async def cmd_help(message: Message):
         "• Или просто напишите, что ищете: <i>прачечная</i>, <i>пропуск гостей</i>, <i>касса</i>.\n"
         "• Команды в текстах вроде /stirka_dsv кликабельны и открывают раздел.\n\n"
         "/menu — меню вашего общежития\n"
-        "/start — выбрать общежитие заново")
+        "/start — выбрать общежитие заново"
+        + ("\n/feedback — сообщить об ошибке в боте или предложить идею" if FEEDBACK_CHAT_ID else ''))
 
 
 # === Админские команды ===
@@ -166,6 +182,7 @@ async def cmd_stats(message: Message):
         '📊 <b>Статистика</b>\n',
         f"Пользователей: {s['users']}",
         f"Активных сегодня: {s['active_today']}, за неделю: {s['active_week']}",
+        f"Сообщений о боте за 30 дней: {s['feedback_month']}",
         '\n<b>По общежитиям:</b>',
         *[f"  {DORMS.get(r['dorm'], r['dorm'])}: {r['c']}" for r in s['by_dorm']],
         '\n<b>Популярные разделы за неделю:</b>',
@@ -206,6 +223,129 @@ async def cmd_reload(message: Message):
     content = fresh
     await message.answer(f'✅ Контент обновлён: {len(content.nodes)} разделов, '
                          f'предупреждений {len(report.warnings)}. Подробнее — /check')
+
+
+# === Обратная связь: ошибка в боте или идея ===
+# Человек пишет одно сообщение (можно с фото) → оно уходит в FEEDBACK_CHAT_ID с подписью,
+# кто и откуда. Реплай админа на это сообщение бот пересылает автору.
+
+FEEDBACK_PROMPT = (
+    '💬 <b>Сообщить об ошибке или идее</b>\n\n'
+    'Напишите одним сообщением, что не так или чего не хватает: неверный график, '
+    'устаревший телефон, нужный раздел. Можно приложить фото.\n\n'
+    'Сообщение получит администратор бота, ответ придёт сюда.')
+
+
+async def ask_feedback(message: Message, user, chat_id: int):
+    if not FEEDBACK_CHAT_ID:
+        await message.answer('Обратная связь пока не настроена.')
+        return
+    remember(user, chat_id, 'feedback_start')
+    awaiting_feedback.add(chat_id)
+    await message.answer(FEEDBACK_PROMPT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text='✖️ Отмена', callback_data='fb:x')]]))
+
+
+@router.message(Command('feedback'))
+async def cmd_feedback(message: Message):
+    await ask_feedback(message, message.from_user, message.chat.id)
+
+
+@router.callback_query(F.data == 'fb')
+async def on_feedback_button(callback: CallbackQuery):
+    await callback.answer()
+    await ask_feedback(callback.message, callback.from_user, callback.message.chat.id)
+
+
+@router.callback_query(F.data == 'fb:x')
+async def on_feedback_cancel(callback: CallbackQuery):
+    awaiting_feedback.discard(callback.message.chat.id)
+    await callback.answer('Отменено')
+    try:
+        await callback.message.delete()
+    except TelegramBadRequest:
+        pass
+
+
+def feedback_header(user, dorm: str | None, context: tuple[str, str] | None) -> str:
+    who = html.escape(user.full_name or '—')
+    if user.username:
+        who += f' @{user.username}'
+    lines = ['💬 <b>Сообщение о боте</b>',
+             f'От: {who} (id <code>{user.id}</code>)',
+             f'Общежитие: {DORMS.get(dorm, "не выбрано")}']
+    if context:
+        action, detail = context
+        if action == 'open' and detail in content.nodes and detail != ROOT:
+            lines.append(f'Последний раздел: /{detail} — {html.escape(content.nodes[detail].title)}')
+        elif action == 'search_miss':
+            lines.append(f'Перед этим искал и не нашёл: «{html.escape(detail or "")}»')
+        elif action == 'search':
+            lines.append(f'Перед этим искал: «{html.escape(detail or "")}»')
+    lines.append('\n<i>Ответьте реплаем на это или следующее сообщение — бот перешлёт ответ.</i>')
+    return '\n'.join(lines)
+
+
+async def feedback_reply_author(message: Message) -> dict | bool:
+    """Фильтр: реплай админа на пересланный отзыв. Отдаёт хендлеру автора отзыва."""
+    if not (FEEDBACK_CHAT_ID and message.chat.id == FEEDBACK_CHAT_ID and message.reply_to_message):
+        return False
+    if (message.text or '').startswith('/'):
+        return False
+    conn = get_connection()
+    author = feedback_author(conn, message.chat.id, message.reply_to_message.message_id)
+    conn.close()
+    return {'author': author} if author else False
+
+
+@router.message(feedback_reply_author)
+async def on_feedback_reply(message: Message, bot: Bot, author: int):
+    try:
+        await bot.send_message(author, '💬 <b>Ответ на ваше сообщение о боте:</b>')
+        await message.copy_to(author)
+    except TelegramAPIError as e:
+        await message.reply(f'❌ Не доставлено: {html.escape(str(e))}')
+        return
+    conn = get_connection()
+    log_action(conn, author, 'feedback_reply')
+    conn.close()
+    await message.reply('✅ Ответ отправлен')
+
+
+def waiting_feedback(message: Message) -> bool:
+    return message.chat.id in awaiting_feedback and not (message.text or '').startswith('/')
+
+
+@router.message(F.func(waiting_feedback))
+async def on_feedback(message: Message, bot: Bot):
+    chat_id = message.chat.id
+    awaiting_feedback.discard(chat_id)
+    now = time.monotonic()
+    if now - last_feedback.get(chat_id, float('-inf')) < FEEDBACK_COOLDOWN:
+        await message.answer('⏳ Вы только что писали. Подождите минуту и нажмите кнопку ещё раз.')
+        return
+
+    conn = get_connection()
+    header = feedback_header(message.from_user, get_dorm(conn, chat_id), last_context(conn, chat_id))
+    try:
+        head = await bot.send_message(FEEDBACK_CHAT_ID, header)
+        copy = await message.copy_to(FEEDBACK_CHAT_ID)
+    except TelegramAPIError as e:
+        conn.close()
+        log.warning('feedback from %s not delivered: %s', chat_id, e)
+        await message.answer('😔 Не получилось отправить. Попробуйте ещё раз чуть позже.')
+        return
+    add_feedback(conn, chat_id, FEEDBACK_CHAT_ID, [head.message_id, copy.message_id])
+    conn.close()
+    last_feedback[chat_id] = now
+
+    dorm = remember(message.from_user, chat_id, 'feedback',
+                    (message.text or message.caption or '[без текста]')[:200])
+    await message.answer(
+        '✅ Спасибо! Сообщение передано. Если понадобится уточнить, ответ придёт сюда.',
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text='🏠 Меню', callback_data=f'n:{dorm if dorm in content.nodes else ROOT}'),
+        ]]))
 
 
 # === Разделы как команды: /stirka_dsv ===
@@ -250,11 +390,13 @@ async def on_text(message: Message):
     remember(message.from_user, message.chat.id, 'search' if found else 'search_miss', query.lower())
 
     if not found:
+        buttons = [[InlineKeyboardButton(text='🏠 Меню', callback_data=f'n:{dorm if dorm in content.nodes else ROOT}')]]
+        if FEEDBACK_CHAT_ID:
+            # запрос подхватится в подпись к сообщению из журнала (search_miss)
+            buttons.append([InlineKeyboardButton(text='💬 Написать, чего не хватает', callback_data='fb')])
         await message.answer(
             '🤔 Ничего не нашёл. Попробуйте другими словами или загляните в меню.',
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text='🏠 Меню', callback_data=f'n:{dorm if dorm in content.nodes else ROOT}'),
-            ]]))
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
         return
     if len(found) == 1:
         await send_node(message, found[0].id, dorm)
@@ -281,11 +423,14 @@ async def main():
         parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
     dp = Dispatcher()
     dp.include_router(router)
-    await bot.set_my_commands([
+    commands = [
         BotCommand(command='menu', description='Меню моего общежития'),
         BotCommand(command='start', description='Выбрать общежитие'),
         BotCommand(command='help', description='Как пользоваться ботом'),
-    ])
+    ]
+    if FEEDBACK_CHAT_ID:
+        commands.append(BotCommand(command='feedback', description='Сообщить об ошибке или идее'))
+    await bot.set_my_commands(commands)
 
     print("[bot] Started. Press Ctrl+C to stop.")
     await dp.start_polling(bot)

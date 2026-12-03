@@ -20,7 +20,7 @@ import yaml
 ROOT = 'start'
 DORMS = {'dsv': 'ДСВ', 'dsk': 'ДСК', 'dsya': 'ДСЯ'}
 # команды самого бота, на них можно ссылаться из текстов
-BOT_COMMANDS = {'start', 'menu', 'help'}
+BOT_COMMANDS = {'start', 'menu', 'help', 'feedback'}
 
 MAX_MESSAGE = 4000          # у Telegram 4096, оставляем запас
 ALLOWED_TAGS = {'b', 'strong', 'i', 'em', 'u', 'ins', 's', 'strike', 'del',
