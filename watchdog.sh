@@ -11,6 +11,7 @@ set -uo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 NAME="studkom"
 STATE="$DIR/data/watchdog.state"
+RESTARTS="$DIR/data/watchdog.restarts"
 
 env_get() { grep -E "^$1=" "$DIR/.env" | head -1 | cut -d= -f2- | tr -d '\r\n '; }
 
@@ -34,30 +35,65 @@ if [ "${1:-}" = "test" ]; then
 fi
 
 prev="$(cat "$STATE" 2>/dev/null || echo up)"
+now() { date '+%d.%m %H:%M'; }
+LOGS_HINT="Смотрите: cd $DIR && docker compose logs --tail 50"
+
+# Статус контейнера и сколько раз Docker сам его перезапускал (restart: unless-stopped).
+# Одного «есть в docker ps» мало: контейнер, который падает по кругу
+# (например, отозван токен), там тоже виден — между падениями он «работает».
+inspect() {
+  read -r status restarts < <(docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$NAME" 2>/dev/null)
+  status="${status:-missing}"
+  restarts="${restarts:-0}"
+}
+
+inspect
+# Первый запуск после обновления сторожа: счётчика ещё нет — берём текущий, чтобы
+# старые перезапуски не подняли ложную тревогу. Пересоздание контейнера (деплой)
+# сбрасывает счётчик в 0 — тогда новых перезапусков просто нет
+prev_restarts="$(cat "$RESTARTS" 2>/dev/null)"
+[[ "$prev_restarts" =~ ^[0-9]+$ ]] || prev_restarts="$restarts"
+new_restarts=$(( restarts > prev_restarts ? restarts - prev_restarts : 0 ))
+
+mark_up() {
+  if [ "$prev" = "down" ]; then
+    notify "✅ studkom снова работает ($(now))"
+    echo "$(date '+%F %T') снова работает"
+  elif [ -n "${1:-}" ]; then
+    notify "$1"
+    echo "$(date '+%F %T') $2"
+  fi
+  echo up > "$STATE"
+}
+
+mark_down() {
+  # тревога одна на весь простой, а не каждые 5 минут
+  [ "$prev" = "down" ] || notify "$1"
+  echo "$(date '+%F %T') $2"
+  echo down > "$STATE"
+}
 
 # В журнал пишем только перемены состояния: строка «ok» каждые 5 минут
 # за год раздула бы лог до мегабайтов без пользы
-if docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
-  if [ "$prev" = "down" ]; then
-    notify "✅ studkom снова работает ($(date '+%d.%m %H:%M'))"
-    echo "$(date '+%F %T') снова работает"
+if [ "$status" = "restarting" ] || [ "$new_restarts" -ge 2 ]; then
+  # docker compose up тут не поможет: контейнер есть, он сам падает при старте
+  mark_down "🔴 studkom падает и перезапускается по кругу (перезапусков за 5 минут: $new_restarts). $LOGS_HINT" \
+            "падает по кругу, перезапусков с прошлой проверки: $new_restarts"
+elif [ "$status" = "running" ]; then
+  if [ "$new_restarts" -eq 1 ]; then
+    mark_up "⚠️ studkom падал, Docker перезапустил его сам ($(now))" "падал, Docker перезапустил сам"
+  else
+    mark_up
   fi
-  echo up > "$STATE"
 else
-  echo "$(date '+%F %T') контейнер не запущен, поднимаю"
+  echo "$(date '+%F %T') контейнер в состоянии $status, поднимаю"
   cd "$DIR" && docker compose up -d >/dev/null 2>&1
   sleep 10
-  if docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
-    if [ "$prev" = "down" ]; then
-      notify "✅ studkom снова работает ($(date '+%d.%m %H:%M'))"
-    else
-      notify "⚠️ studkom падал, поднял автоматически ($(date '+%d.%m %H:%M'))"
-    fi
-    echo "$(date '+%F %T') поднят"
-    echo up > "$STATE"
+  inspect
+  if [ "$status" = "running" ]; then
+    mark_up "⚠️ studkom падал, поднял автоматически ($(now))" "поднят"
   else
-    [ "$prev" = "down" ] || notify "🔴 studkom не запускается. Смотрите: cd $DIR && docker compose logs --tail 50"
-    echo "$(date '+%F %T') не поднимается"
-    echo down > "$STATE"
+    mark_down "🔴 studkom не запускается. $LOGS_HINT" "не поднимается (состояние: $status)"
   fi
 fi
+echo "$restarts" > "$RESTARTS"
